@@ -13,6 +13,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -45,6 +46,7 @@ MOBILE_NEUTRAL_FRAME = bytes((0x55, 0, 0, 0, 0, 0, 0, 0, 0))
 # Repeated while the arms prepare: straighten and enable the chassis, and let
 # the lift's proven first-takeover path hold its measured position at zero speed.
 MOBILE_STARTUP_FRAME = bytes((0x55, 0, 0, 0, 0, 0, 0, 1, 0))
+MOBILE_SHUTDOWN_FRAME = bytes((0x55, 0, 0, 0, 0, 0, 0, 2, 0))
 KEYS = tuple(
     f"{side}_{motor}.pos" for side in SIDES for motor in [*[f"joint_{i}" for i in range(1, 8)], "gripper"]
 )
@@ -61,12 +63,52 @@ def open_mobile_serial(path):
     return module.SerialPort(path)
 
 
+class MobileVRInput:
+    """Map mobile commands directly from VR without waiting for IK."""
+
+    def __init__(self, args):
+        examples = Path(__file__).resolve().parents[3] / "examples/mobile_openarm"
+        if str(examples) not in sys.path:
+            sys.path.insert(0, str(examples))
+        from mobile_mapper import MobileMapper
+        from vr_input import ZMQReceiver
+
+        self.receiver = ZMQReceiver(args.vr_endpoint, "vr_data", 0.3)
+        self.mapper = MobileMapper(
+            speed=args.mobile_speed,
+            spin=args.mobile_spin,
+            lift_speed=args.lift_speed,
+            **{
+                f"{name}_sign": getattr(args, f"{name}_sign")
+                for name in ("drive", "steer", "spin", "lift")
+            },
+        )
+        self.previous = time.monotonic()
+        self.last_commands = None
+        self.next_report = self.previous
+
+    def sample(self):
+        self.receiver.poll()
+        now = time.monotonic()
+        commands = self.mapper.step(self.receiver.snapshot(), now - self.previous)
+        self.previous = now
+        if commands != self.last_commands and now >= self.next_report:
+            logger.info("Mobile direct command: %s", commands)
+            self.last_commands = commands
+            self.next_report = now + 0.25
+        return commands.encode()
+
+    def close(self):
+        self.receiver.close()
+
+
 class MobileOutput:
     """Validate local IK frames and exclusively own the C-board serial port."""
 
     def __init__(self, path, port_factory=open_mobile_serial):
         self.port = port_factory(path)
         self.closed = False
+        self.shutdown_requested = False
         self.hold_frame = MOBILE_NEUTRAL_FRAME
         try:
             self.write(MOBILE_NEUTRAL_FRAME)
@@ -102,7 +144,30 @@ class MobileOutput:
         self.port.read()
 
     def write_startup(self):
+        self.shutdown_requested = False
         self.write(MOBILE_STARTUP_FRAME)
+
+    def wait_for_status(self, timeout=0.5):
+        deadline = time.monotonic() + timeout
+        received = bytearray()
+        while time.monotonic() < deadline:
+            received.extend(self.port.read())
+            if len(received) >= 12:
+                return bytes(received)
+            time.sleep(0.01)
+        return b""
+
+    def write_shutdown(self):
+        self.shutdown_requested = True
+        self.write(MOBILE_SHUTDOWN_FRAME)
+
+    def request_shutdown(self, repeats=5):
+        if self.closed:
+            return
+        self.port.reset_output_buffer()
+        for _ in range(repeats):
+            self.write_shutdown()
+            time.sleep(0.02)
 
     def write_live(self, frame):
         """Send live motion and remember an equivalent stationary hold frame."""
@@ -124,9 +189,10 @@ class MobileOutput:
         if self.closed:
             return
         try:
-            self.port.reset_output_buffer()
-            self.port.write(MOBILE_NEUTRAL_FRAME)
-            time.sleep(0.02)
+            if not self.shutdown_requested:
+                self.port.reset_output_buffer()
+                self.port.write(MOBILE_NEUTRAL_FRAME)
+                time.sleep(0.02)
         finally:
             self.closed = True
             self.port.close()
@@ -216,15 +282,7 @@ class IKWorker:
             str(args.ik_j2_motion_weight),
             "--vr-filter-scale",
             str(args.vr_filter_scale),
-            "--mobile-speed",
-            str(args.mobile_speed),
-            "--mobile-spin",
-            str(args.mobile_spin),
-            "--lift-speed",
-            str(args.lift_speed),
         ]
-        for name in ("drive", "steer", "spin", "lift"):
-            command.extend((f"--{name}-sign", str(getattr(args, f"{name}_sign"))))
         if args.viewer:
             command.append("--viewer")
         env = dict(os.environ, PYTHONPATH=str(root / "src"), OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
@@ -304,14 +362,15 @@ class CommandGate:
             raise ValueError("Invalid IK joint targets")
         dt = min(0.05, max(0.0, dt))
         for side in SIDES:
-            active = packet["active"][side] is True and 0 <= now - float(packet["vr_time"][side]) <= 0.3
+            fresh = 0 <= now - float(packet["vr_time"][side]) <= 0.3
             for key in self.command:
                 if not key.startswith(side + "_"):
                     continue
-                if not active or dt == 0:
+                gripper = key.endswith("_gripper.pos")
+                active = packet.get("gripper_active", packet["active"]) if gripper else packet["active"]
+                if not fresh or active[side] is not True or dt == 0:
                     self.velocity[key] = 0.0
                     continue
-                gripper = key.endswith("_gripper.pos")
                 destination = target[key]
                 if self.ranges is not None:
                     low, high = self.ranges[key]
@@ -369,7 +428,7 @@ class CommandGate:
         return dict(self.command)
 
 
-def control_loop(backend, worker, initial_command, limits, stop, args, mobile=None):
+def control_loop(backend, worker, initial_command, limits, stop, args, mobile=None, mobile_input=None):
     packet = None
     active = None
     timed_out = True
@@ -392,7 +451,8 @@ def control_loop(backend, worker, initial_command, limits, stop, args, mobile=No
     reset_motion = None
     last_reset_id = 0
     logger.info(
-        "VR_READY: release grips, then grip to control; release both grips + X resets both arms to J4=90"
+        "VR_READY: Grip follows arms; Trigger enables mobile sticks; "
+        "release grips/triggers and click both sticks to reset both arms to J4=90"
     )
     while not stop.is_set():
         tick = time.monotonic()
@@ -438,6 +498,11 @@ def control_loop(backend, worker, initial_command, limits, stop, args, mobile=No
         else:
             timed_out = False
             backend.validate_positions(packet["positions"])
+        mobile_frame = MOBILE_NEUTRAL_FRAME
+        if mobile is not None:
+            if mobile_input is None:
+                raise RuntimeError("Mobile serial output requires its independent VR input")
+            mobile_frame = mobile_input.sample()
         reset_safe = bool(
             packet
             and packet.get("reset_safe") is True
@@ -491,7 +556,7 @@ def control_loop(backend, worker, initial_command, limits, stop, args, mobile=No
             else:
                 reset_motion = None
                 logger.warning(
-                    "VR_RESET_CANCELLED: input lost or grip pressed; holding; press X again to retry"
+                    "VR_RESET_CANCELLED: controls pressed or tracking lost; holding"
                 )
             if reset_motion is None:
                 gate.epoch += 1
@@ -508,12 +573,11 @@ def control_loop(backend, worker, initial_command, limits, stop, args, mobile=No
             )
         backend.send(command)
         if mobile is not None:
-            if fresh and packet is not None:
-                mobile.write_live(packet["mobile_frame"])
-            else:
-                mobile.stop_without_reconfiguring()
+            mobile.write_live(mobile_frame)
         moving = tuple(
-            bool(packet and packet["active"][side] and 0 <= now - packet["vr_time"][side] <= 0.3)
+            bool(
+                packet and packet["active"][side] and 0 <= now - packet["vr_time"][side] <= 0.3
+            )
             for side in SIDES
         )
         if moving != active:
@@ -616,13 +680,27 @@ def run(args, stop, backend_factory=DamiaoPreparationBackend, worker_factory=IKW
     worker = worker_factory(args)
     backend = None
     mobile = None
+    mobile_input = None
     completed = False
     try:
         logger.info("STARTING: loading IK before opening CAN")
         worker.wait_ready(stop)
         if args.mobile_port:
             mobile = MobileOutput(args.mobile_port)
-            logger.info("Mobile C-board preflight passed on %s; neutral command sent", args.mobile_port)
+            status = mobile.wait_for_status()
+            mobile_input = MobileVRInput(args)
+            if status:
+                logger.info(
+                    "Mobile serial on %s: received %d bytes; neutral command sent",
+                    args.mobile_port,
+                    len(status),
+                )
+            else:
+                logger.warning(
+                    "No C-board status received on %s; continuing transmit-only so reset/recovery remains possible",
+                    args.mobile_port,
+                )
+            logger.info("Mobile control path: independent Trigger input; Grip controls arm tracking")
         backend = backend_factory(args, limits)
         backend.connect()
         startup_tick = mobile.write_startup if mobile is not None else None
@@ -669,10 +747,16 @@ def run(args, stop, backend_factory=DamiaoPreparationBackend, worker_factory=IKW
             tick_callback=startup_tick,
         )
         if last is None:
-            last = control_loop(backend, worker, goal, limits, stop, args, mobile)
-            if mobile is not None:
-                mobile.write(MOBILE_NEUTRAL_FRAME)
-        logger.info("STOPPING: returning arms to calibrated zero")
+            last = control_loop(backend, worker, goal, limits, stop, args, mobile, mobile_input)
+        shutdown_tick = None
+        if mobile is not None:
+            mobile.request_shutdown()
+            shutdown_tick = mobile.write_shutdown
+            logger.info("Mobile shutdown frame sent: %s", MOBILE_SHUTDOWN_FRAME.hex(" "))
+        logger.info(
+            "STOPPING: arms returning to calibrated zero while C-board straightens chassis "
+            "and zeros lift; each motor group disables after its return"
+        )
         run_motion(
             backend,
             last,
@@ -680,6 +764,7 @@ def run(args, stop, backend_factory=DamiaoPreparationBackend, worker_factory=IKW
             MotionLimits(duration_s=args.lower_duration_s),
             threading.Event(),
             hold=False,
+            tick_callback=shutdown_tick,
         )
         completed = True
     except Exception:
@@ -689,14 +774,20 @@ def run(args, stop, backend_factory=DamiaoPreparationBackend, worker_factory=IKW
         raise
     finally:
         try:
-            if mobile is not None:
-                mobile.close()
+            if mobile_input is not None:
+                mobile_input.close()
         finally:
             try:
-                if backend is not None:
-                    backend.close(disable_torque=completed)
+                if mobile is not None:
+                    if stop.is_set() and not mobile.shutdown_requested:
+                        mobile.request_shutdown()
+                    mobile.close()
             finally:
-                worker.close()
+                try:
+                    if backend is not None:
+                        backend.close(disable_torque=completed)
+                finally:
+                    worker.close()
     logger.info("STOPPED: calibrated arm zero reached, torque disabled")
 
 
@@ -733,9 +824,9 @@ def build_parser():
         default=None,
         help="C-board CH343 serial path; when set, integrate chassis/lift with real-arm VR control",
     )
-    parser.add_argument("--mobile-speed", type=float, default=0.05, help="Translation m/s; maximum 0.1")
-    parser.add_argument("--mobile-spin", type=float, default=0.005, help="Chassis spin scalar; maximum 0.01")
-    parser.add_argument("--lift-speed", type=float, default=0.05, help="Lift motor rad/s; maximum 0.1")
+    parser.add_argument("--mobile-speed", type=float, default=0.1, help="Translation m/s; maximum 0.1")
+    parser.add_argument("--mobile-spin", type=float, default=0.01, help="Chassis spin scalar; maximum 0.01")
+    parser.add_argument("--lift-speed", type=float, default=0.1, help="Lift motor rad/s; maximum 0.1")
     for name in ("drive", "steer", "spin", "lift"):
         parser.add_argument(
             f"--{name}-sign",

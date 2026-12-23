@@ -7,6 +7,29 @@
 Pinocchio 3.9.0 与 CasADi 3.7.0 由 conda-forge 安装。不要将 Pinocchio 改为 PyPI 的
 `pin==4.1.0`，该 wheel 不包含本项目 IK 使用的 `pinocchio.casadi` 绑定。
 
+## 迁移到车载 NUC
+
+拉取 `mobile_openarm` 分支后，从已经验证过的控制电脑复制以下目录或文件：
+
+- `examples/mobile_openarm/model/` 整个目录。部分 XML、URDF 和 STL 模型资产由 Git 忽略，
+  仅克隆仓库不足以加载完整 IK 模型。
+- 默认标定目录 `~/.cache/huggingface/lerobot/calibration/robots/openarm_follower/` 中的
+  `my_bimanual_follower_left.json` 和 `my_bimanual_follower_right.json`。
+  若使用了自定义 `HF_LEROBOT_CALIBRATION` 或机器人 ID，请复制对应文件。
+
+例如，NUC 已开启 SSH 且已检出代码时，在原控制电脑执行（将用户名和 IP 替换为实际值）：
+
+```bash
+rsync -av ~/lerobot/examples/mobile_openarm/model/ nuc_user@NUC_IP:~/lerobot/examples/mobile_openarm/model/
+ssh nuc_user@NUC_IP 'mkdir -p ~/.cache/huggingface/lerobot/calibration/robots/openarm_follower'
+scp ~/.cache/huggingface/lerobot/calibration/robots/openarm_follower/my_bimanual_follower_{left,right}.json \
+  nuc_user@NUC_IP:~/.cache/huggingface/lerobot/calibration/robots/openarm_follower/
+```
+
+使用同一台实车的现有标定，迁移电脑时不需要重写电机零点。
+NUC 的 CAN FD 接口按实际左右臂接线配置，标称速率 1 Mbps、数据速率 5 Mbps。
+CH343 用户需要 `dialout` 权限，修改用户组后须重新登录。
+
 ## 创建环境
 
 在仓库根目录执行：
@@ -25,7 +48,7 @@ bash examples/mobile_openarm/setup_openarm_runtime.sh --name openarm-runtime-tes
 
 ```bash
 conda activate openarm-runtime
-python examples/mobile_openarm/check_openarm_runtime.py --full
+LD_LIBRARY_PATH="$CONDA_PREFIX/lib" python examples/mobile_openarm/check_openarm_runtime.py --full
 ```
 
 ## 启动 VR Server

@@ -94,9 +94,6 @@ def check_targets():
     for i in range(50):
         packet["leftController"]["position"]["x"] = 0.0005 * i
         packet["leftController"]["thumbstick"] = {"x": 0, "y": 0, "pressed": False}
-        # Simulation-home inputs must have no effect on the real motor target.
-        packet["leftController"]["xButton"] = True
-        packet["rightController"]["bButton"] = True
         tick()
     assert max(abs(state["command"][k] - initial[k]) for k in KEYS if k.startswith("left_joint")) > 0.05
     np.testing.assert_allclose(
@@ -105,29 +102,37 @@ def check_targets():
         atol=1e-6,
     )
     held = dict(state["command"])
-    packet["leftController"]["thumbstick"] = {"x": 0, "y": 1, "pressed": False}
+    packet["leftController"]["trigger"] = True
+    packet["leftController"]["thumbstick"]["y"] = -1
+    packet["rightController"]["trigger"] = True
+    packet["rightController"]["thumbstick"] = {"x": 0, "y": 1, "pressed": False}
     for i in range(10):
-        packet["leftController"]["position"]["x"] += 0.002
+        packet["leftController"]["position"]["x"] += 0.0005
         result = tick()
-        assert not result["active"]["left"] and result["reason"]["left"] == "mobile_control"
-    np.testing.assert_allclose(
-        [state["command"][k] for k in KEYS if k.startswith("left")],
-        [held[k] for k in KEYS if k.startswith("left")],
-        atol=1e-6,
+        assert all(result["active"].values())
+        assert not any(result["gripper_active"].values())
+    assert any(
+        abs(state["command"][k] - held[k]) > 0.001 for k in KEYS if k.startswith("left_joint")
     )
-    packet["leftController"]["thumbstick"] = {"x": 0, "y": 0, "pressed": False}
-    tick()
     arm_indices = np.concatenate([np.r_[a.qpos, a.fingers] for a in targeter.sim.arms.values()])
     other = np.setdiff1d(np.arange(len(mobile_before)), arm_indices)
     np.testing.assert_allclose(targeter.sim.data.qpos[other], mobile_before[other])
-    packet["leftController"]["trigger"] = True
+    packet["leftController"]["gripActive"] = False
+    packet["leftController"]["xButton"] = True
     for _ in range(120):
-        assert tick()["positions"]["left_gripper.pos"] == -65
+        result = tick()
+        assert not result["active"]["left"] and result["gripper_active"]["left"]
+        assert result["positions"]["left_gripper.pos"] == -65
     assert state["command"]["left_gripper.pos"] == -65
-    packet["leftController"]["trigger"] = False
+    packet["leftController"]["xButton"] = False
+    result = tick()
+    assert not result["gripper_active"]["left"]
+    assert state["command"]["left_gripper.pos"] == -65
+    packet["leftController"]["yButton"] = True
     for _ in range(120):
         assert tick()["positions"]["left_gripper.pos"] == 0
     assert state["command"]["left_gripper.pos"] == 0
+    packet["leftController"]["yButton"] = False
     state["blocked"] = True
     assert not any(tick()["active"].values()), "Explicit global block must disarm both hands"
     state["blocked"] = False
@@ -154,7 +159,7 @@ def check_targets():
             [state["limits"][f"{side}_joint_{i}.pos"][0] + 3 for i in range(1, 8)],
         )
     print(
-        "PASS real IK: continuity, deadman, per-hand loss/recovery, epoch, physical limits, gripper degrees, mobile inputs ignored"
+        "PASS real IK: continuity, tracking recovery, simultaneous Trigger and Grip, independent gripper buttons"
     )
 
 
@@ -259,6 +264,10 @@ def check_worker():
         def stop_without_reconfiguring(self):
             mobile_frames.append(MOBILE_NEUTRAL_FRAME)
 
+    class FakeMobileInput:
+        def sample(self):
+            return MOBILE_NEUTRAL_FRAME
+
     class FakeBackend:
         arms = {
             side: SimpleNamespace(config=SimpleNamespace(joint_limits=limits))
@@ -279,7 +288,9 @@ def check_worker():
     try:
         worker.wait_ready(stop)
         initial = dict(command)
-        result = control_loop(FakeBackend(), worker, initial, MotionLimits(), stop, args, FakeMobile())
+        result = control_loop(
+            FakeBackend(), worker, initial, MotionLimits(), stop, args, FakeMobile(), FakeMobileInput()
+        )
         assert result == initial, "No VR input must hold the preparation target"
         assert mobile_frames and all(frame == MOBILE_NEUTRAL_FRAME for frame in mobile_frames)
         print(
@@ -297,7 +308,12 @@ def check_reset_button():
     targeter = RealArmTargets(receiver)
     state = state_packet()
     packet = {f"{side}Controller": controller() for side in SIDES}
-    packet["leftController"]["xButton"] = True
+    for hand in packet.values():
+        hand["thumbstick"]["pressed"] = True
+
+    def click_sticks(pressed):
+        for hand in packet.values():
+            hand["thumbstick"]["pressed"] = pressed
 
     def tick(*, stale=False):
         receiver.ingest(json.dumps(packet))
@@ -306,36 +322,37 @@ def check_reset_button():
         state["state_time"] = time.monotonic()
         return targeter.step(state, 0.02)
 
-    assert tick()["reset_id"] == 0, "Startup-held X must not reset"
-    packet["leftController"]["xButton"] = False
+    assert tick()["reset_id"] == 0, "A startup-held chord must not reset"
+    click_sticks(False)
     tick()
-    packet["leftController"]["xButton"] = True
+    packet["rightController"]["thumbstick"]["pressed"] = True
+    assert tick()["reset_id"] == 0, "A single stick click must not reset"
+    click_sticks(True)
     result = tick()
     assert result["reset_id"] == 1 and result["reset_safe"]
-    assert tick()["reset_id"] == 1, "Held X must not repeat"
+    assert tick()["reset_id"] == 1, "Held clicks must not repeat"
     state["resetting"] = True
-    packet["leftController"]["xButton"] = False
+    click_sticks(False)
     tick()
-    packet["leftController"]["xButton"] = True
+    click_sticks(True)
     assert tick()["reset_id"] == 1, "Do not queue resets during motion"
     state["resetting"] = False
     state["epoch"] += 1
-    assert tick()["reset_id"] == 1, "Held X at completion must not restart"
-    for unsafe in ("grip", "tracking"):
-        packet["leftController"]["xButton"] = False
-        packet["rightController"]["aButton"] = True
-        assert tick()["reset_id"] == 1, "A is not the dual-arm reset"
-        packet["leftController"]["xButton"] = True
-        packet["rightController"]["gripActive"] = unsafe == "grip"
+    assert tick()["reset_id"] == 1, "Held clicks at completion must not restart"
+    for unsafe in ("gripActive", "trigger", "aButton", "tracking"):
+        click_sticks(False)
+        tick()
+        click_sticks(True)
+        packet["rightController"][unsafe] = True
         result = tick(stale=unsafe == "tracking")
         assert result["reset_id"] == 1 and not result["reset_safe"]
-        packet["rightController"]["gripActive"] = False
-        assert tick()["reset_id"] == 1, "Restored tracking/released grip cannot replay held X"
-    packet["leftController"]["xButton"] = False
+        packet["rightController"][unsafe] = False
+        assert tick()["reset_id"] == 1, "Restored tracking/released controls cannot replay held clicks"
+    click_sticks(False)
     tick()
-    packet["leftController"]["xButton"] = True
+    click_sticks(True)
     assert tick()["reset_id"] == 2
-    print("PASS X reset: both grips released, edge-triggered, no held/stale/queued reset; A ignored")
+    print("PASS dual-stick reset: released controls, edge-triggered, no held/stale/queued reset")
 
 
 def check_j2_retraction():

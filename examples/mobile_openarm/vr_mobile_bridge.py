@@ -8,7 +8,7 @@ import time
 
 from mobile_mapper import MobileMapper
 from mobile_serial_port import SerialPort
-from mobile_serial_protocol import Commands
+from mobile_serial_protocol import Commands, SHUTDOWN_FRAME
 from vr_input import FifoReceiver, ZMQReceiver
 
 
@@ -19,9 +19,9 @@ def build_parser():
     parser.add_argument("--vr-endpoint", default="tcp://127.0.0.1:5567")
     parser.add_argument("--vr-transport", choices=("fifo", "zmq"), default="fifo")
     parser.add_argument("--vr-fifo", default="/tmp/openarm-vr-mobile.fifo")
-    parser.add_argument("--speed", type=float, default=0.05, help="Translation m/s; maximum 0.1")
-    parser.add_argument("--spin", type=float, default=0.005, help="Original chassis spin scalar; maximum 0.01")
-    parser.add_argument("--lift-speed", type=float, default=0.05, help="Lift motor rad/s; maximum 0.1")
+    parser.add_argument("--speed", type=float, default=0.1, help="Translation m/s; maximum 0.1")
+    parser.add_argument("--spin", type=float, default=0.01, help="Original chassis spin scalar; maximum 0.01")
+    parser.add_argument("--lift-speed", type=float, default=0.1, help="Lift motor rad/s; maximum 0.1")
     for name in ("drive", "steer", "spin", "lift"):
         parser.add_argument(
             f"--{name}-sign",
@@ -87,8 +87,8 @@ def main():
             if now >= report:
                 left, right = controllers["left"], controllers["right"]
                 print(
-                    f"vr=left(valid={left.valid}, grip={left.grip}, stick={left.stick.tolist()}) "
-                    f"right(valid={right.valid}, grip={right.grip}, stick={right.stick.tolist()}) "
+                    f"vr=left(valid={left.valid}, trigger={left.trigger}, stick={left.stick.tolist()}) "
+                    f"right(valid={right.valid}, trigger={right.trigger}, stick={right.stick.tolist()}) "
                     f"commands={commands}",
                     flush=True,
                 )
@@ -100,8 +100,10 @@ def main():
         if port:
             try:
                 port.reset_output_buffer()
-                port.write(Commands().encode())
-                time.sleep(0.02)
+                for _ in range(5):
+                    port.write(SHUTDOWN_FRAME)
+                    time.sleep(0.02)
+                print(f"Mobile shutdown frame sent: {SHUTDOWN_FRAME.hex(' ')}", flush=True)
             finally:
                 port.close()
         receiver.close()

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 FRAME_SIZE = 9
 CHASSIS_HEADER = 0x55
+SHUTDOWN_FRAME = bytes((CHASSIS_HEADER, 0, 0, 0, 0, 0, 0, 2, 0))
 
 
 @dataclass(frozen=True)

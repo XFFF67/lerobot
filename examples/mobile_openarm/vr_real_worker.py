@@ -8,7 +8,6 @@ import time
 import mujoco
 import numpy as np
 from keyboard_sim import parse_args
-from mobile_mapper import MobileMapper
 from vr_input import ZMQReceiver
 from vr_sim import VRSimulator, add_vr_args
 
@@ -36,13 +35,6 @@ class RealArmTargets:
         margin=3,
         j2_motion_weight=DEFAULT_J2_MOTION_WEIGHT,
         filter_scale=0.65,
-        mobile_speed=0.05,
-        mobile_spin=0.005,
-        lift_speed=0.05,
-        drive_sign=-1,
-        steer_sign=1,
-        spin_sign=1,
-        lift_sign=1,
     ):
         if not np.isfinite(j2_motion_weight) or not 1 <= j2_motion_weight <= 32:
             raise ValueError("IK J2 motion weight must be finite and between 1 and 32")
@@ -87,16 +79,8 @@ class RealArmTargets:
         self.unreachable = set()
         self.reset_id = 0
         self.reset_button_armed = False
+        self.gripper_armed = dict.fromkeys(SIDES, False)
         self.display = mujoco.MjData(self.sim.model)
-        self.mobile = MobileMapper(
-            speed=mobile_speed,
-            spin=mobile_spin,
-            lift_speed=lift_speed,
-            drive_sign=drive_sign,
-            steer_sign=steer_sign,
-            spin_sign=spin_sign,
-            lift_sign=lift_sign,
-        )
 
     def rebase_anchor(self, side):
         """Discard blocked travel, retaining the *new* hand delta on this frame."""
@@ -150,6 +134,7 @@ class RealArmTargets:
             self.unreachable.clear()
             self.epoch = state["epoch"]
             self.reset_button_armed = False
+            self.gripper_armed = dict.fromkeys(SIDES, False)
         if state.get("resetting", False):
             self.sim.clear_vr()
             self.unreachable.clear()
@@ -160,14 +145,16 @@ class RealArmTargets:
         self.display.qpos[:] = self.sim.data.qpos
         self.set_positions(self.display, state["positions"])
         controllers = self.receiver.snapshot()
-        mobile_commands = self.mobile.step(controllers, dt)
-        mobile_suppressed = self.mobile.suppressed_arms
-        reset_safe = all(c.valid and not c.grip for c in controllers.values())
+        reset_safe = all(
+            c.valid and not (c.grip or c.trigger or c.primary or c.secondary)
+            for c in controllers.values()
+        )
+        reset_clicks = [c.stick_pressed for c in controllers.values()]
         if not all(c.valid for c in controllers.values()):
             self.reset_button_armed = False
-        elif not controllers["left"].primary:
+        elif not any(reset_clicks):
             self.reset_button_armed = True
-        else:
+        elif all(reset_clicks):
             if (
                 self.reset_button_armed
                 and reset_safe
@@ -198,14 +185,7 @@ class RealArmTargets:
             blocked = set(state.get("blocked_joints", ())) | recovery.keys()
             if side in self.unreachable or any(key.startswith(side + "_") for key in blocked):
                 self.rebase_anchor(side)
-            if side in mobile_suppressed:
-                # Joystick commands have priority over incidental hand-pose
-                # motion. Hold and rebase so returning the stick to center
-                # resumes arm control without a jump.
-                self.rebase_anchor(side)
-                result = None
-            else:
-                result = self.sim.step_arm(side, controllers[side], min(0.05, max(0, dt)))
+            result = self.sim.step_arm(side, controllers[side], min(0.05, max(0, dt)), update_gripper=False)
             self.unreachable.discard(side)
             if result is not None:
                 # An ordinary joint-rate limit must retain a reachable target
@@ -218,7 +198,6 @@ class RealArmTargets:
             active[side] = bool(
                 not state.get("blocked", False)
                 and not state.get("resetting", False)
-                and side not in mobile_suppressed
                 and c.valid
                 and c.grip
                 and self.sim.armed[side]
@@ -226,8 +205,6 @@ class RealArmTargets:
             reasons[side] = (
                 "limit_hold"
                 if state.get("blocked", False)
-                else "mobile_control"
-                if side in mobile_suppressed
                 else "tracking_lost_or_stale"
                 if not c.valid
                 else "grip_released"
@@ -236,18 +213,22 @@ class RealArmTargets:
                 if self.sim.armed[side]
                 else "release_grip_required"
             )
-        # Only the motor process executes the explicit dual-arm X reset.
-        # Simulator homing, A/B/Y and mobile controls cannot write real targets.
+        # Arm tracking and face-button gripper control have separate deadmen.
         positions = dict(state["command"])
+        gripper_active = {}
         for side, arm in self.sim.arms.items():
-            if not active[side]:
-                continue
-            for index, value in enumerate(np.rad2deg(self.sim.data.qpos[arm.qpos]), 1):
-                key = f"{side}_joint_{index}.pos"
-                positions[key] = float(np.clip(value, *state["limits"][key]))
-            # Send the full endpoint, independently of arm IK and finger slide
-            # increments. Motor-side gripper slew controls the opening duration.
-            positions[f"{side}_gripper.pos"] = -65.0 if controllers[side].trigger else 0.0
+            if active[side]:
+                for index, value in enumerate(np.rad2deg(self.sim.data.qpos[arm.qpos]), 1):
+                    key = f"{side}_joint_{index}.pos"
+                    positions[key] = float(np.clip(value, *state["limits"][key]))
+            c = controllers[side]
+            if not c.valid or state.get("blocked", False) or state.get("resetting", False):
+                self.gripper_armed[side] = False
+            elif not (c.primary or c.secondary):
+                self.gripper_armed[side] = True
+            gripper_active[side] = self.gripper_armed[side] and c.primary != c.secondary
+            if gripper_active[side]:
+                positions[f"{side}_gripper.pos"] = -65.0 if c.primary else 0.0
         return {
             "type": "target",
             "epoch": self.epoch,
@@ -255,10 +236,10 @@ class RealArmTargets:
             "sent_at": time.monotonic(),
             "positions": positions,
             "active": active,
+            "gripper_active": gripper_active,
             "reason": reasons,
             "reset_id": self.reset_id,
             "reset_safe": reset_safe,
-            "mobile_frame": list(mobile_commands.encode()),
             "vr_time": {
                 side: self.receiver.received_at[side] if np.isfinite(self.receiver.received_at[side]) else -1
                 for side in SIDES
@@ -277,16 +258,6 @@ def main():
     parser.add_argument("--vr-filter-scale", type=float, default=0.65)
     parser.add_argument("--joint-limit-margin-deg", type=float, default=3)
     parser.add_argument("--ik-j2-motion-weight", type=float, default=DEFAULT_J2_MOTION_WEIGHT)
-    parser.add_argument("--mobile-speed", type=float, default=0.05)
-    parser.add_argument("--mobile-spin", type=float, default=0.005)
-    parser.add_argument("--lift-speed", type=float, default=0.05)
-    for name in ("drive", "steer", "spin", "lift"):
-        parser.add_argument(
-            f"--{name}-sign",
-            type=int,
-            choices=(-1, 1),
-            default=-1 if name == "drive" else 1,
-        )
     parser.add_argument("--viewer", action="store_true")
     args = parser.parse_args()
     sock = socket.socket(fileno=args.fd)
@@ -303,13 +274,6 @@ def main():
             margin=args.joint_limit_margin_deg,
             j2_motion_weight=args.ik_j2_motion_weight,
             filter_scale=args.vr_filter_scale,
-            mobile_speed=args.mobile_speed,
-            mobile_spin=args.mobile_spin,
-            lift_speed=args.lift_speed,
-            **{
-                f"{name}_sign": getattr(args, f"{name}_sign")
-                for name in ("drive", "steer", "spin", "lift")
-            },
         )
         if args.viewer:
             import mujoco.viewer

@@ -116,7 +116,7 @@ class VRSimulator(KeyboardSimulator):
         if previous != self.chassis.last_status:
             print(f"[VR] {self.chassis.last_status}", flush=True)
 
-    def step_arm(self, side: str, controller: Controller, dt: float):
+    def step_arm(self, side: str, controller: Controller, dt: float, *, update_gripper=True):
         arm = self.arms[side]
         if not controller.valid:
             self.armed[side] = False
@@ -206,10 +206,11 @@ class VRSimulator(KeyboardSimulator):
                     anchor.tcp_position -= excess * direction
                     filtered_excess = max(0.0, float((anchor.filtered_position - achieved_local) @ direction))
                     anchor.filtered_position -= filtered_excess * direction
-        limits = self.model.jnt_range[arm.finger_joints]
-        target = limits[:, 1] if controller.trigger else limits[:, 0]
-        step = self.args.gripper_speed_m_s * dt
-        self.data.qpos[arm.fingers] += np.clip(target - self.data.qpos[arm.fingers], -step, step)
+        if update_gripper:
+            limits = self.model.jnt_range[arm.finger_joints]
+            target = limits[:, 1] if controller.trigger else limits[:, 0]
+            step = self.args.gripper_speed_m_s * dt
+            self.data.qpos[arm.fingers] += np.clip(target - self.data.qpos[arm.fingers], -step, step)
         self.forward()
         return result
 

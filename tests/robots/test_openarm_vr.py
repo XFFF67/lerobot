@@ -249,7 +249,17 @@ def test_mobile_output_validates_worker_frames_and_stops_on_close(monkeypatch):
     assert port.reads == 4 and port.reset and port.closed
 
 
-def test_arm_control_loop_writes_mobile_frame_from_same_target_packet(monkeypatch):
+def test_mobile_output_latches_shutdown_before_close(monkeypatch):
+    port = FakeMobilePort()
+    monkeypatch.setattr(vr.time, "sleep", lambda _: None)
+    output = vr.MobileOutput("unused", lambda _: port)
+    output.request_shutdown(repeats=2)
+    output.close()
+    assert port.writes == [vr.MOBILE_NEUTRAL_FRAME, vr.MOBILE_SHUTDOWN_FRAME, vr.MOBILE_SHUTDOWN_FRAME]
+    assert port.reads == 6 and port.reset and port.closed
+
+
+def test_mobile_path_can_send_while_arm_is_tracking(monkeypatch):
     args, backend, worker = fake_runtime()
     args.run_seconds = 0.04
     worker.process.poll.return_value = None
@@ -264,16 +274,22 @@ def test_arm_control_loop_writes_mobile_frame_from_same_target_packet(monkeypatc
     monkeypatch.setattr(vr.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(stop, "wait", lambda dt: now.__setitem__(0, now[0] + dt))
     mobile = Mock()
-    frame = [0x55, 0, 0, 0, 0, 25, 0, 1, 10]
+    mobile_input = Mock()
+    frame = bytes((0x55, 0, 0, 0, 0, 25, 0, 1, 10))
+    mobile_input.sample.return_value = frame
 
     def incoming(_):
-        return packet(now=now[0], type="target", mobile_frame=frame)
+        target = packet(now=now[0], type="target")
+        target["positions"]["left_joint_1.pos"] = 10.0
+        return target
 
     monkeypatch.setattr(vr, "latest_packet", incoming)
     monkeypatch.setattr(vr, "send_packet", lambda *_: True)
-    vr.control_loop(backend, worker, positions(), vr.MotionLimits(), stop, args, mobile)
+    vr.control_loop(backend, worker, positions(), vr.MotionLimits(), stop, args, mobile, mobile_input)
     assert mobile.write_live.call_count >= 1
     assert all(call.args[0] == frame for call in mobile.write_live.call_args_list)
+    assert mobile_input.sample.call_count == mobile.write_live.call_count
+    assert backend.send.call_args.args[0]["left_joint_1.pos"] > 0.0
 
 
 @pytest.mark.parametrize("scenario", ["grasp", "opening_jam", "arm_jam"])
